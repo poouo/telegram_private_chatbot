@@ -13,6 +13,11 @@ const CONFIG = {
     RATE_LIMIT_MESSAGE: 45,
     RATE_LIMIT_VERIFY: 3,
     RATE_LIMIT_WINDOW: 60,
+    VERIFY_FAIL_LIMIT: 2,              // 短时间答错次数上限
+    VERIFY_FAIL_WINDOW_SECONDS: 600,    // 统计答错次数的时间窗口：10分钟
+    VERIFY_FAIL_BLOCK_SECONDS: 1800,    // 达到上限后的验证冷却：30分钟
+    CAPTCHA_IMAGE_WIDTH: 360,
+    CAPTCHA_IMAGE_HEIGHT: 140,
     BUTTON_COLUMNS: 2,
     MAX_TITLE_LENGTH: 128,
     MAX_NAME_LENGTH: 30,
@@ -31,24 +36,28 @@ const topicCreateInFlight = new Map();
 // 管理员权限缓存（实例内）
 const adminStatusCache = new Map();
 
-// --- 本地题库 (15条) ---
-const LOCAL_QUESTIONS = [
-    {"question": "冰融化后会变成什么？", "correct_answer": "水", "incorrect_answers": ["石头", "木头", "火"]},
-    {"question": "正常人有几只眼睛？", "correct_answer": "2", "incorrect_answers": ["1", "3", "4"]},
-    {"question": "以下哪个属于水果？", "correct_answer": "香蕉", "incorrect_answers": ["白菜", "猪肉", "大米"]},
-    {"question": "1 加 2 等于几？", "correct_answer": "3", "incorrect_answers": ["2", "4", "5"]},
-    {"question": "5 减 2 等于几？", "correct_answer": "3", "incorrect_answers": ["1", "2", "4"]},
-    {"question": "2 乘以 3 等于几？", "correct_answer": "6", "incorrect_answers": ["4", "5", "7"]},
-    {"question": "10 加 5 等于几？", "correct_answer": "15", "incorrect_answers": ["10", "12", "20"]},
-    {"question": "8 减 4 等于几？", "correct_answer": "4", "incorrect_answers": ["2", "3", "5"]},
-    {"question": "在天上飞的交通工具是什么？", "correct_answer": "飞机", "incorrect_answers": ["汽车", "轮船", "自行车"]},
-    {"question": "星期一的后面是星期几？", "correct_answer": "星期二", "incorrect_answers": ["星期日", "星期五", "星期三"]},
-    {"question": "鱼通常生活在哪里？", "correct_answer": "水里", "incorrect_answers": ["树上", "土里", "火里"]},
-    {"question": "我们用什么器官来听声音？", "correct_answer": "耳朵", "incorrect_answers": ["眼睛", "鼻子", "嘴巴"]},
-    {"question": "晴朗的天空通常是什么颜色的？", "correct_answer": "蓝色", "incorrect_answers": ["绿色", "红色", "紫色"]},
-    {"question": "太阳从哪个方向升起？", "correct_answer": "东方", "incorrect_answers": ["西方", "南方", "北方"]},
-    {"question": "小狗发出的叫声通常是？", "correct_answer": "汪汪", "incorrect_answers": ["喵喵", "咩咩", "呱呱"]}
-];
+const DIGIT_SEGMENTS = {
+    "0": ["a", "b", "c", "d", "e", "f"],
+    "1": ["b", "c"],
+    "2": ["a", "b", "g", "e", "d"],
+    "3": ["a", "b", "g", "c", "d"],
+    "4": ["f", "g", "b", "c"],
+    "5": ["a", "f", "g", "c", "d"],
+    "6": ["a", "f", "g", "c", "d", "e"],
+    "7": ["a", "b", "c"],
+    "8": ["a", "b", "c", "d", "e", "f", "g"],
+    "9": ["a", "b", "c", "d", "f", "g"]
+};
+
+const SEGMENT_LINES = {
+    a: [0.22, 0.12, 0.78, 0.12],
+    b: [0.84, 0.18, 0.84, 0.88],
+    c: [0.84, 1.10, 0.84, 1.80],
+    d: [0.22, 1.86, 0.78, 1.86],
+    e: [0.16, 1.10, 0.16, 1.80],
+    f: [0.16, 0.18, 0.16, 0.88],
+    g: [0.22, 1.00, 0.78, 1.00]
+};
 
 // --- 辅助工具函数 ---
 
@@ -370,6 +379,395 @@ async function checkRateLimit(userId, env, action = 'message', limit = 20, windo
     return { allowed: true, remaining: limit - count - 1 };
 }
 
+async function getVerificationBlock(userId, env) {
+    return await env.TOPIC_MAP.get(`verify_block:${userId}`);
+}
+
+async function clearVerificationFailureState(userId, env) {
+    await env.TOPIC_MAP.delete(`verify_fail:${userId}`);
+    await env.TOPIC_MAP.delete(`verify_block:${userId}`);
+}
+
+async function recordVerificationFailure(userId, env) {
+    const failKey = `verify_fail:${userId}`;
+    const current = parseInt(await env.TOPIC_MAP.get(failKey) || "0");
+    const next = current + 1;
+
+    await env.TOPIC_MAP.put(failKey, String(next), { expirationTtl: CONFIG.VERIFY_FAIL_WINDOW_SECONDS });
+
+    if (next >= CONFIG.VERIFY_FAIL_LIMIT) {
+        await env.TOPIC_MAP.put(`verify_block:${userId}`, "1", { expirationTtl: CONFIG.VERIFY_FAIL_BLOCK_SECONDS });
+        await env.TOPIC_MAP.delete(failKey);
+        return { blocked: true, attempts: next };
+    }
+
+    return { blocked: false, attempts: next };
+}
+
+function generateMathChallenge() {
+    const operator = secureRandomInt(0, 2) === 0 ? "+" : "-";
+    let left;
+    let right;
+    let answer;
+
+    if (operator === "+") {
+        left = secureRandomInt(10, 90);
+        right = secureRandomInt(10, 100 - left);
+        answer = left + right;
+    } else {
+        left = secureRandomInt(10, 100);
+        right = secureRandomInt(10, left + 1);
+        answer = left - right;
+    }
+
+    const options = generateMathAnswerOptions(answer);
+
+    return {
+        expression: `${left}${operator}${right}`,
+        correct: String(answer),
+        options
+    };
+}
+
+function generateMathAnswerOptions(answer) {
+    const values = new Set([answer]);
+    const offsets = shuffleArray([1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 10, -10, 11, -11, 20, -20]);
+
+    for (const offset of offsets) {
+        const value = answer + offset;
+        if (value >= 0 && value <= 99) {
+            values.add(value);
+        }
+        if (values.size >= 4) break;
+    }
+
+    while (values.size < 4) {
+        values.add(secureRandomInt(0, 100));
+    }
+
+    return shuffleArray(Array.from(values)).map(String);
+}
+
+function getPublicBaseUrl(env) {
+    return String(env.PUBLIC_BASE_URL || env.WORKER_URL || env.BASE_URL || "").replace(/\/+$/, "");
+}
+
+async function handleCaptchaImageRequest(request, env) {
+    if (request.method !== "GET") return null;
+
+    const url = new URL(request.url);
+    const match = url.pathname.match(/^\/captcha\/([a-z0-9]{12})\.png$/);
+    if (!match) return null;
+
+    const verifyId = match[1];
+    const state = await safeGetJSON(env, `chal:${verifyId}`, null);
+    if (!state || !state.expression) {
+        return new Response("Not found", { status: 404 });
+    }
+
+    const image = renderCaptchaPng(state.expression);
+    return new Response(image, {
+        headers: {
+            "content-type": "image/png",
+            "cache-control": "no-store, max-age=0"
+        }
+    });
+}
+
+function renderCaptchaPng(expression) {
+    const width = CONFIG.CAPTCHA_IMAGE_WIDTH;
+    const height = CONFIG.CAPTCHA_IMAGE_HEIGHT;
+    const canvas = createCanvas(width, height, [248, 250, 252, 255]);
+
+    drawCaptchaBackground(canvas);
+    drawCaptchaExpression(canvas, expression);
+    drawCaptchaForegroundNoise(canvas);
+
+    return encodePng(width, height, canvas.pixels);
+}
+
+function createCanvas(width, height, background) {
+    const pixels = new Uint8Array(width * height * 4);
+    for (let i = 0; i < pixels.length; i += 4) {
+        pixels[i] = background[0];
+        pixels[i + 1] = background[1];
+        pixels[i + 2] = background[2];
+        pixels[i + 3] = background[3];
+    }
+    return { width, height, pixels };
+}
+
+function drawCaptchaBackground(canvas) {
+    for (let i = 0; i < 24; i++) {
+        const horizontal = secureRandomInt(0, 2) === 0;
+        const color = [
+            secureRandomInt(135, 220),
+            secureRandomInt(135, 220),
+            secureRandomInt(135, 220),
+            secureRandomInt(65, 120)
+        ];
+
+        if (horizontal) {
+            const y = secureRandomInt(8, canvas.height - 8);
+            drawLine(canvas, 0, y, canvas.width, y + secureRandomInt(-8, 9), color, secureRandomInt(1, 3));
+        } else {
+            const x = secureRandomInt(8, canvas.width - 8);
+            drawLine(canvas, x, 0, x + secureRandomInt(-8, 9), canvas.height, color, secureRandomInt(1, 3));
+        }
+    }
+
+    for (let i = 0; i < 900; i++) {
+        drawDot(canvas, secureRandomInt(0, canvas.width), secureRandomInt(0, canvas.height), secureRandomInt(1, 3), [
+            secureRandomInt(90, 210),
+            secureRandomInt(90, 210),
+            secureRandomInt(90, 210),
+            secureRandomInt(35, 95)
+        ]);
+    }
+}
+
+function drawCaptchaForegroundNoise(canvas) {
+    for (let i = 0; i < 10; i++) {
+        const color = [
+            secureRandomInt(40, 170),
+            secureRandomInt(40, 170),
+            secureRandomInt(40, 170),
+            secureRandomInt(55, 105)
+        ];
+        const x1 = secureRandomInt(0, canvas.width);
+        const y1 = secureRandomInt(0, canvas.height);
+        const x2 = secureRandomInt(0, canvas.width);
+        const y2 = secureRandomInt(0, canvas.height);
+        drawLine(canvas, x1, y1, x2, y2, color, 1);
+    }
+}
+
+function drawCaptchaExpression(canvas, expression) {
+    const chars = expression.split("");
+    const gap = 9;
+    const charWidths = chars.map(ch => /\d/.test(ch) ? 44 : 34);
+    const totalWidth = charWidths.reduce((sum, w) => sum + w, 0) + gap * (chars.length - 1);
+    let x = Math.floor((canvas.width - totalWidth) / 2);
+    const baseY = Math.floor(canvas.height / 2) + secureRandomInt(-4, 5);
+
+    chars.forEach((ch, index) => {
+        const cw = charWidths[index];
+        const angle = secureRandomInt(-9, 10) * Math.PI / 180;
+        const color = [
+            secureRandomInt(18, 55),
+            secureRandomInt(40, 78),
+            secureRandomInt(65, 105),
+            230
+        ];
+
+        drawCaptchaChar(canvas, ch, x + cw / 2, baseY + secureRandomInt(-5, 6), cw, 72, angle, color);
+        x += cw + gap;
+    });
+}
+
+function drawCaptchaChar(canvas, ch, cx, cy, width, height, angle, color) {
+    if (/\d/.test(ch)) {
+        const segments = DIGIT_SEGMENTS[ch] || [];
+        for (const segment of segments) {
+            const line = SEGMENT_LINES[segment];
+            drawLocalLine(
+                canvas,
+                cx,
+                cy,
+                angle,
+                (line[0] - 0.5) * width,
+                (line[1] - 1) * height,
+                (line[2] - 0.5) * width,
+                (line[3] - 1) * height,
+                color,
+                7
+            );
+        }
+        return;
+    }
+
+    if (ch === "+") {
+        drawLocalLine(canvas, cx, cy, angle, -width * 0.32, 0, width * 0.32, 0, color, 7);
+        drawLocalLine(canvas, cx, cy, angle, 0, -height * 0.26, 0, height * 0.26, color, 7);
+        return;
+    }
+
+    if (ch === "-") {
+        drawLocalLine(canvas, cx, cy, angle, -width * 0.34, 0, width * 0.34, 0, color, 7);
+    }
+}
+
+function drawLocalLine(canvas, cx, cy, angle, x1, y1, x2, y2, color, thickness) {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const rx1 = cx + x1 * cos - y1 * sin;
+    const ry1 = cy + x1 * sin + y1 * cos;
+    const rx2 = cx + x2 * cos - y2 * sin;
+    const ry2 = cy + x2 * sin + y2 * cos;
+    drawLine(canvas, rx1, ry1, rx2, ry2, color, thickness);
+}
+
+function drawLine(canvas, x1, y1, x2, y2, color, thickness = 1) {
+    const steps = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1), 1);
+    const radius = Math.max(0.5, thickness / 2);
+
+    for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = x1 + (x2 - x1) * t;
+        const y = y1 + (y2 - y1) * t;
+        drawDot(canvas, x, y, radius, color);
+    }
+}
+
+function drawDot(canvas, x, y, radius, color) {
+    const minX = Math.max(0, Math.floor(x - radius));
+    const maxX = Math.min(canvas.width - 1, Math.ceil(x + radius));
+    const minY = Math.max(0, Math.floor(y - radius));
+    const maxY = Math.min(canvas.height - 1, Math.ceil(y + radius));
+    const radiusSq = radius * radius;
+
+    for (let py = minY; py <= maxY; py++) {
+        for (let px = minX; px <= maxX; px++) {
+            const dx = px - x;
+            const dy = py - y;
+            if (dx * dx + dy * dy <= radiusSq) {
+                blendPixel(canvas, px, py, color);
+            }
+        }
+    }
+}
+
+function blendPixel(canvas, x, y, color) {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix < 0 || ix >= canvas.width || iy < 0 || iy >= canvas.height) return;
+
+    const offset = (iy * canvas.width + ix) * 4;
+    const alpha = (color[3] === undefined ? 255 : color[3]) / 255;
+    const invAlpha = 1 - alpha;
+
+    canvas.pixels[offset] = Math.round(color[0] * alpha + canvas.pixels[offset] * invAlpha);
+    canvas.pixels[offset + 1] = Math.round(color[1] * alpha + canvas.pixels[offset + 1] * invAlpha);
+    canvas.pixels[offset + 2] = Math.round(color[2] * alpha + canvas.pixels[offset + 2] * invAlpha);
+    canvas.pixels[offset + 3] = 255;
+}
+
+function encodePng(width, height, rgba) {
+    const stride = width * 4 + 1;
+    const raw = new Uint8Array(stride * height);
+
+    for (let y = 0; y < height; y++) {
+        const rowStart = y * stride;
+        raw[rowStart] = 0;
+        raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), rowStart + 1);
+    }
+
+    const ihdr = new Uint8Array(13);
+    writeUint32(ihdr, 0, width);
+    writeUint32(ihdr, 4, height);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+
+    return concatUint8Arrays([
+        new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+        pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", zlibStore(raw)),
+        pngChunk("IEND", new Uint8Array(0))
+    ]);
+}
+
+function zlibStore(data) {
+    const chunks = [new Uint8Array([0x78, 0x01])];
+    let offset = 0;
+
+    while (offset < data.length) {
+        const len = Math.min(65535, data.length - offset);
+        const final = offset + len >= data.length;
+        const block = new Uint8Array(5 + len);
+        const nlen = (~len) & 0xffff;
+
+        block[0] = final ? 1 : 0;
+        block[1] = len & 0xff;
+        block[2] = (len >>> 8) & 0xff;
+        block[3] = nlen & 0xff;
+        block[4] = (nlen >>> 8) & 0xff;
+        block.set(data.subarray(offset, offset + len), 5);
+        chunks.push(block);
+        offset += len;
+    }
+
+    const adler = adler32(data);
+    const footer = new Uint8Array(4);
+    writeUint32(footer, 0, adler);
+    chunks.push(footer);
+
+    return concatUint8Arrays(chunks);
+}
+
+function pngChunk(type, data) {
+    const typeBytes = new TextEncoder().encode(type);
+    const chunk = new Uint8Array(12 + data.length);
+    writeUint32(chunk, 0, data.length);
+    chunk.set(typeBytes, 4);
+    chunk.set(data, 8);
+
+    const crcInput = new Uint8Array(typeBytes.length + data.length);
+    crcInput.set(typeBytes, 0);
+    crcInput.set(data, typeBytes.length);
+    writeUint32(chunk, 8 + data.length, crc32(crcInput));
+
+    return chunk;
+}
+
+function writeUint32(target, offset, value) {
+    target[offset] = (value >>> 24) & 0xff;
+    target[offset + 1] = (value >>> 16) & 0xff;
+    target[offset + 2] = (value >>> 8) & 0xff;
+    target[offset + 3] = value & 0xff;
+}
+
+function concatUint8Arrays(arrays) {
+    const total = arrays.reduce((sum, array) => sum + array.length, 0);
+    const output = new Uint8Array(total);
+    let offset = 0;
+    for (const array of arrays) {
+        output.set(array, offset);
+        offset += array.length;
+    }
+    return output;
+}
+
+function adler32(data) {
+    let a = 1;
+    let b = 0;
+    for (const byte of data) {
+        a = (a + byte) % 65521;
+        b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) >>> 0;
+}
+
+let crcTable = null;
+
+function crc32(data) {
+    if (!crcTable) {
+        crcTable = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+            let c = i;
+            for (let k = 0; k < 8; k++) {
+                c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+            }
+            crcTable[i] = c >>> 0;
+        }
+    }
+
+    let crc = 0xffffffff;
+    for (const byte of data) {
+        crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
 export default {
   async fetch(request, env, ctx) {
     // 环境自检
@@ -378,16 +776,21 @@ export default {
     if (!env.SUPERGROUP_ID) return new Response("Error: SUPERGROUP_ID not set.");
 
     // 【修复 #7】规范化环境变量，统一为字符串类型
+    const requestUrl = new URL(request.url);
     const normalizedEnv = {
         ...env,
         SUPERGROUP_ID: String(env.SUPERGROUP_ID),
-        BOT_TOKEN: String(env.BOT_TOKEN)
+        BOT_TOKEN: String(env.BOT_TOKEN),
+        PUBLIC_BASE_URL: String(env.PUBLIC_BASE_URL || env.WORKER_URL || env.BASE_URL || requestUrl.origin).replace(/\/+$/, "")
     };
 
     // 验证 SUPERGROUP_ID 格式
     if (!normalizedEnv.SUPERGROUP_ID.startsWith("-100")) {
         return new Response("Error: SUPERGROUP_ID must start with -100");
     }
+
+    const captchaResponse = await handleCaptchaImageRequest(request, normalizedEnv);
+    if (captchaResponse) return captchaResponse;
 
     if (request.method !== "POST") return new Response("OK");
 
@@ -810,6 +1213,14 @@ async function handleAdminReply(msg, env, ctx) {
 // ---------------- 验证模块 (纯本地) ----------------
 
 async function sendVerificationChallenge(userId, env, pendingMsgId) {
+    if (await getVerificationBlock(userId, env)) {
+        await tgCall(env, "sendMessage", {
+            chat_id: userId,
+            text: "⏳ 验证失败次数过多，请30分钟后再试。"
+        });
+        return;
+    }
+
     // 【修复 #1】检查是否已有进行中的验证
     const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
     if (existingChallenge) {
@@ -818,8 +1229,9 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         const state = await safeGetJSON(env, chalKey, null);
 
         // KV 可能存在不一致/过期：自愈清理后重新下发
-        if (!state || state.userId !== userId) {
+        if (!state || state.userId !== userId || !state.expression) {
             await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+            await env.TOPIC_MAP.delete(chalKey);
         } else {
             if (pendingMsgId) {
                 let pendingIds = [];
@@ -854,13 +1266,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         return;
     }
 
-    // 【修复 #9】使用加密安全的随机数
-    const q = LOCAL_QUESTIONS[secureRandomInt(0, LOCAL_QUESTIONS.length)];
-    const challenge = {
-        question: q.question,
-        correct: q.correct_answer,
-        options: shuffleArray([...q.incorrect_answers, q.correct_answer])
-    };
+    const challenge = generateMathChallenge();
 
     // 【修复 #9】使用加密安全的ID生成
     const verifyId = secureRandomId(CONFIG.VERIFY_ID_LENGTH);
@@ -871,6 +1277,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
     const state = {
         answerIndex: answerIndex,      // 存储索引
         options: challenge.options,     // 存储完整选项列表
+        expression: challenge.expression,
         pending_ids: pendingMsgId ? [pendingMsgId] : [],
         userId: userId                  // 添加用户ID验证
     };
@@ -883,7 +1290,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
     Logger.info('verification_sent', {
         userId,
         verifyId,
-        question: q.question,
+        expression: challenge.expression,
         pendingCount: state.pending_ids.length
     });
 
@@ -898,12 +1305,29 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         keyboard.push(buttons.slice(i, i + CONFIG.BUTTON_COLUMNS));
     }
 
-    await tgCall(env, "sendMessage", {
+    const captchaUrl = `${getPublicBaseUrl(env)}/captcha/${verifyId}.png`;
+
+    const sendResult = await tgCall(env, "sendPhoto", {
         chat_id: userId,
-        text: `🛡️ **人机验证**\n\n${challenge.question}\n\n请点击下方按钮回答 (回答正确后将自动发送您刚才的消息)。`,
+        photo: captchaUrl,
+        caption: `🛡️ **人机验证**\n\n请计算图片中的算式，并点击正确答案。回答正确后将自动发送您刚才的消息。`,
         parse_mode: "Markdown",
         reply_markup: { inline_keyboard: keyboard }
     });
+
+    if (!sendResult.ok) {
+        await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+        await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+        Logger.error('verification_photo_send_failed', sendResult.description || "unknown", {
+            userId,
+            verifyId,
+            captchaUrl
+        });
+        await tgCall(env, "sendMessage", {
+            chat_id: userId,
+            text: "⚠️ 验证图片发送失败，请稍后再试。"
+        });
+    }
 }
 
 async function handleCallbackQuery(query, env, ctx) {
@@ -917,6 +1341,15 @@ async function handleCallbackQuery(query, env, ctx) {
         const verifyId = parts[1];
         const selectedIndex = parseInt(parts[2]);  // 【修复 #6】用户选择的索引
         const userId = query.from.id;
+
+        if (await getVerificationBlock(userId, env)) {
+            await tgCall(env, "answerCallbackQuery", {
+                callback_query_id: query.id,
+                text: "⏳ 验证失败次数过多，请30分钟后再试。",
+                show_alert: true
+            });
+            return;
+        }
 
         const stateStr = await env.TOPIC_MAP.get(`chal:${verifyId}`);
         if (!stateStr) {
@@ -975,15 +1408,16 @@ async function handleCallbackQuery(query, env, ctx) {
             // 30天有效期 - 使用配置常量
             await env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: CONFIG.VERIFIED_EXPIRE_SECONDS });
             await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
+            await clearVerificationFailureState(userId, env);
 
             // 【修复 #1】清理所有相关挑战
             await env.TOPIC_MAP.delete(`chal:${verifyId}`);
             await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
 
-            await tgCall(env, "editMessageText", {
+            await tgCall(env, "editMessageCaption", {
                 chat_id: userId,
                 message_id: query.message.message_id,
-                text: "✅ **验证成功**\n\n您现在可以自由对话了。",
+                caption: "✅ **验证成功**\n\n您现在可以自由对话了。",
                 parse_mode: "Markdown"
             });
 
@@ -1038,17 +1472,32 @@ async function handleCallbackQuery(query, env, ctx) {
                 }
             }
         } else {
+            const failure = await recordVerificationFailure(userId, env);
+            await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+
             Logger.info('verification_failed', {
                 userId,
                 verifyId,
                 selectedIndex,
-                correctIndex: state.answerIndex
+                correctIndex: state.answerIndex,
+                blocked: failure.blocked,
+                attempts: failure.attempts
             });
 
             await tgCall(env, "answerCallbackQuery", {
                 callback_query_id: query.id,
-                text: "❌ 答案错误",
+                text: failure.blocked ? "❌ 答错次数过多，请30分钟后再试。" : "❌ 答案错误，请重新发送消息再验证。",
                 show_alert: true
+            });
+
+            await tgCall(env, "editMessageCaption", {
+                chat_id: userId,
+                message_id: query.message.message_id,
+                caption: failure.blocked
+                    ? "❌ **验证失败**\n\n答错次数过多，请30分钟后再试。"
+                    : "❌ **验证失败**\n\n请重新发送消息获取新的验证图片。",
+                parse_mode: "Markdown"
             });
         }
     } catch (e) {
